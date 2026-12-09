@@ -1402,11 +1402,55 @@ WifiChip::getSupportedRadioCombinationsInternal() {
     std::tie(legacy_status, legacy_matrix) =
             legacy_hal_.lock()->getSupportedRadioCombinationsMatrix();
     if (legacy_status != legacy_hal::WIFI_SUCCESS) {
-        LOG(ERROR) << "Failed to get SupportedRadioCombinations matrix from legacy HAL: "
-                   << legacyErrorToString(legacy_status);
         if (legacy_matrix != nullptr) {
             free(legacy_matrix);
         }
+        bool has_multi_sta = false;
+        for (const auto& mode : modes_) {
+            for (const auto& combo : mode.availableCombinations) {
+                for (const auto& limit : combo.limits) {
+                    if (limit.maxIfaces >= 2 &&
+                        std::find(limit.types.begin(), limit.types.end(),
+                                  IfaceConcurrencyType::STA) != limit.types.end()) {
+                        has_multi_sta = true;
+                        break;
+                    }
+                }
+                if (has_multi_sta) break;
+            }
+            if (has_multi_sta) break;
+        }
+        if (has_multi_sta &&
+            (legacy_status == legacy_hal::WIFI_ERROR_NOT_SUPPORTED ||
+             legacy_status == legacy_hal::WIFI_ERROR_UNKNOWN)) {
+            auto make_cfg = [](WifiBand band, WifiAntennaMode mode) {
+                WifiRadioConfiguration cfg;
+                cfg.bandInfo = band;
+                cfg.antennaMode = mode;
+                return cfg;
+            };
+            auto add_combo = [&](std::initializer_list<WifiRadioConfiguration> cfgs) {
+                WifiRadioCombination combo;
+                combo.radioConfigurations.assign(cfgs.begin(), cfgs.end());
+                aidl_combinations.push_back(std::move(combo));
+            };
+            // Fallback DBS radio combinations for legacy HALs without matrix support
+            add_combo({make_cfg(WifiBand::BAND_24GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_2X2)});
+            add_combo({make_cfg(WifiBand::BAND_5GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_2X2)});
+            add_combo({make_cfg(WifiBand::BAND_6GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_2X2)});
+            add_combo({make_cfg(WifiBand::BAND_24GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1),
+                       make_cfg(WifiBand::BAND_5GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1)});
+            add_combo({make_cfg(WifiBand::BAND_24GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1),
+                       make_cfg(WifiBand::BAND_6GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1)});
+            add_combo({make_cfg(WifiBand::BAND_5GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1),
+                       make_cfg(WifiBand::BAND_6GHZ, WifiAntennaMode::WIFI_ANTENNA_MODE_1X1)});
+            LOG(INFO) << "Legacy HAL lacks radio combinations matrix ("
+                      << legacyErrorToString(legacy_status)
+                      << "); returning fallback DBS combinations for multi-STA";
+            return {aidl_combinations, ndk::ScopedAStatus::ok()};
+        }
+        LOG(ERROR) << "Failed to get SupportedRadioCombinations matrix from legacy HAL: "
+                   << legacyErrorToString(legacy_status);
         return {aidl_combinations, createWifiStatusFromLegacyError(legacy_status)};
     }
 
